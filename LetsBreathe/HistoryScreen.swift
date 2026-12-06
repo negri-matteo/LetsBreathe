@@ -8,16 +8,16 @@ import MessageUI
 // MARK: - Esportazione (Salva in File, email)
 
 struct ExportState {
+    var payload: CSVPayload?
     var document: CSVDocument?
-    var fileName = "apnea"
-    var sessionCount = 0
     var showExporter = false
     var showMail = false
     var mailUnavailable = false
 }
 
 struct ExportMenu: View {
-    let sessions: [ApneaSession]
+    /// Il CSV si prepara solo quando serve.
+    let payload: () -> CSVPayload
     @Binding var state: ExportState
 
     var body: some View {
@@ -45,33 +45,27 @@ struct ExportMenu: View {
     }
 
     private func prepare() {
-        state.document = CSVDocument(text: CSVExporter.csv(for: sessions))
-        state.fileName = CSVExporter.fileName(for: sessions)
-        state.sessionCount = sessions.count
+        let payload = payload()
+        state.payload = payload
+        state.document = CSVDocument(text: payload.text)
     }
 }
 
 private struct CSVExportModifier: ViewModifier {
     @Binding var state: ExportState
 
-    private var mailBody: String {
-        state.sessionCount == 1
-            ? L("In allegato i dati di una sessione di apnea in formato CSV.", "Attached is the data from one breath-hold session in CSV format.")
-            : L("In allegato i dati di \(state.sessionCount) sessioni di apnea in formato CSV.", "Attached is the data from \(state.sessionCount) breath-hold sessions in CSV format.")
-    }
-
     func body(content: Content) -> some View {
         content
             .fileExporter(isPresented: $state.showExporter,
                           document: state.document,
                           contentType: .commaSeparatedText,
-                          defaultFilename: state.fileName) { _ in }
+                          defaultFilename: state.payload?.fileName ?? "letsbreathe") { _ in }
             .sheet(isPresented: $state.showMail) {
                 #if canImport(MessageUI)
-                MailComposer(subject: L("Sessioni di apnea", "Breath-hold sessions"),
-                             body: mailBody,
+                MailComposer(subject: state.payload?.mailSubject ?? "Let's Breathe",
+                             body: state.payload?.mailBody ?? "",
                              attachment: Data((state.document?.text ?? "").utf8),
-                             fileName: state.fileName + ".csv") {
+                             fileName: (state.payload?.fileName ?? "letsbreathe") + ".csv") {
                     state.showMail = false
                 }
                 .ignoresSafeArea()
@@ -140,21 +134,58 @@ enum MailComposer {
 
 // MARK: - Storico
 
+/// Destinazione di navigazione per il dettaglio di una sessione di respirazione.
+struct BreathingRoute: Hashable {
+    let id: UUID
+}
+
 struct HistoryScreen: View {
+    enum Kind: Hashable { case apnea, breathing }
+
     @EnvironmentObject private var store: ApneaStore
 
+    @AppStorage("historyKind") private var kindRaw = "apnea"
+    @State private var tagFilter: String?
     @State private var export = ExportState()
-    @State private var pendingDelete: ApneaSession?
+    @State private var pendingDelete: UUID?
     @State private var isSelecting = false
     @State private var selection: Set<UUID> = []
     @State private var confirmBatchDelete = false
+    @State private var tagEditor: TagEditorRequest?
 
-    private var totalHold: Double {
-        store.sessions.reduce(0) { $0 + $1.totalHold }
+    private var kind: Kind { kindRaw == "breathing" ? .breathing : .apnea }
+
+    private var kindBinding: Binding<Kind> {
+        Binding(get: { kind }, set: { kindRaw = $0 == .breathing ? "breathing" : "apnea" })
+    }
+
+    // MARK: Dati filtrati
+
+    private func matches(_ tags: [String]) -> Bool {
+        guard let tagFilter else { return true }
+        return Tags.contains(tags, tagFilter)
+    }
+
+    private var apneaSessions: [ApneaSession] { store.sessions.filter { matches($0.tags) } }
+    private var breathingSessions: [BreathingSession] { store.breathingSessions.filter { matches($0.tags) } }
+
+    /// Sessioni del tipo scelto, senza filtro.
+    private var hasAnySession: Bool {
+        kind == .apnea ? !store.sessions.isEmpty : !store.breathingSessions.isEmpty
+    }
+
+    /// Tag usati dalle sessioni del tipo scelto.
+    private var kindTags: [String] {
+        let tags = kind == .apnea ? store.sessions.flatMap(\.tags) : store.breathingSessions.flatMap(\.tags)
+        return Tags.normalized(tags).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private var visibleIDs: [UUID] {
+        kind == .apnea ? apneaSessions.map(\.id) : breathingSessions.map(\.id)
     }
 
     private var allSelected: Bool {
-        !store.sessions.isEmpty && selection.count == store.sessions.count
+        !visibleIDs.isEmpty && Set(visibleIDs).isSubset(of: selection)
     }
 
     private var selectionLabel: String {
@@ -165,33 +196,60 @@ struct HistoryScreen: View {
         }
     }
 
-    /// In modalità selezione si esporta solo ciò che è selezionato.
-    private var exportSessions: [ApneaSession] {
-        guard isSelecting else { return store.sessions }
-        return store.sessions.filter { selection.contains($0.id) }
+    /// Si esporta ciò che si vede: con il filtro solo le sessioni con quel tag,
+    /// in modalità selezione solo quelle selezionate.
+    private func exportPayload() -> CSVPayload {
+        switch kind {
+        case .apnea:
+            let sessions = isSelecting ? apneaSessions.filter { selection.contains($0.id) } : apneaSessions
+            return CSVExporter.payload(for: sessions)
+        case .breathing:
+            let sessions = isSelecting ? breathingSessions.filter { selection.contains($0.id) } : breathingSessions
+            return CSVExporter.payload(for: sessions)
+        }
     }
+
+    private var exportDisabled: Bool {
+        isSelecting ? selection.isEmpty : visibleIDs.isEmpty
+    }
+
+    // MARK: Body
 
     var body: some View {
         NavigationStack {
-            Group {
-                if store.sessions.isEmpty {
+            List {
+                controlsSection
+                if !hasAnySession {
                     emptyState
+                } else if visibleIDs.isEmpty {
+                    noMatchState
+                } else if kind == .apnea {
+                    if !isSelecting {
+                        apneaSummary
+                        apneaChart
+                    }
+                    apneaList
                 } else {
-                    sessionList
+                    if !isSelecting {
+                        breathingSummary
+                        breathingCharts
+                    }
+                    breathingList
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .scrollContentBackground(.hidden)
+            .fadeAboveTabBar()
             .background(AppBackground())
             .navigationTitle(L("Storico", "History"))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if !store.sessions.isEmpty {
+                    if !visibleIDs.isEmpty || isSelecting {
                         Button(isSelecting ? L("Fine", "Done") : L("Seleziona", "Select"), action: toggleSelectionMode)
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    ExportMenu(sessions: exportSessions, state: $export)
-                        .disabled(exportSessions.isEmpty)
+                    ExportMenu(payload: exportPayload, state: $export)
+                        .disabled(exportDisabled)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -200,14 +258,27 @@ struct HistoryScreen: View {
             .navigationDestination(for: UUID.self) { id in
                 SessionDetailView(sessionID: id)
             }
+            .navigationDestination(for: BreathingRoute.self) { route in
+                BreathingDetailView(sessionID: route.id)
+            }
             .csvExport($export)
+            .tagEditor($tagEditor)
+            .onChange(of: kindRaw) { _, _ in
+                tagFilter = nil
+                selection.removeAll()
+                isSelecting = false
+            }
+            .onChange(of: kindTags) { _, tags in
+                // Il tag del filtro è stato tolto da tutte le sessioni.
+                if let tagFilter, !Tags.contains(tags, tagFilter) { self.tagFilter = nil }
+            }
             .confirmationDialog(
                 L("Eliminare questa sessione?", "Delete this session?"),
                 isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
                 titleVisibility: .visible,
                 presenting: pendingDelete
-            ) { session in
-                Button(L("Elimina", "Delete"), role: .destructive) { store.delete(id: session.id) }
+            ) { id in
+                Button(L("Elimina", "Delete"), role: .destructive) { delete([id]) }
                 Button(L("Annulla", "Cancel"), role: .cancel) {}
             } message: { _ in
                 Text(L("I dati della sessione vengono rimossi dal telefono e l'azione non si può annullare.", "The session data will be removed from this phone. This can't be undone."))
@@ -228,129 +299,259 @@ struct HistoryScreen: View {
         .preferredColorScheme(.dark)
     }
 
-    private var emptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "chart.xyaxis.line")
-                .font(.system(size: 48))
-                .foregroundStyle(Theme.accentGradient)
-            Text(L("Ancora nessuna sessione", "No sessions yet"))
-                .font(.system(.title3, design: .rounded, weight: .bold))
-            Text(L("Fai una sessione nella scheda Apnea: tempi, battito e ossigenazione compaiono qui.", "Do a session in the Apnea tab: times, heart rate and blood oxygen will appear here."))
-                .font(.callout)
-                .foregroundStyle(.white.opacity(0.7))
-                .multilineTextAlignment(.center)
-        }
-        .foregroundStyle(.white)
-        .padding(32)
-    }
+    // MARK: Controlli in cima
 
-    private var sessionList: some View {
-        List {
-            // Durante la selezione restano solo le sessioni: riepilogo e grafico tornano dopo.
-            if !isSelecting {
-                summarySection
-                chartSection
-            }
-            sessionsSection
-        }
-        .scrollContentBackground(.hidden)
-        .fadeAboveTabBar()
-    }
-
-    private var summarySection: some View {
+    private var controlsSection: some View {
         Section {
-            HStack(spacing: 10) {
-                StatTile(title: L("Sessioni", "Sessions"), value: "\(store.sessions.count)")
-                StatTile(title: "Record", value: (store.record ?? 0).stopwatchString, tint: Theme.mint)
-                StatTile(title: L("Apnea totale", "Total apnea"), value: Int(totalHold).clockString, tint: Theme.cyan)
+            VStack(alignment: .leading, spacing: 12) {
+                Picker(L("Tipo di sessione", "Session type"), selection: kindBinding) {
+                    Text("Apnea").tag(Kind.apnea)
+                    Text(L("Respirazione", "Breathing")).tag(Kind.breathing)
+                }
+                .pickerStyle(.segmented)
+                .disabled(isSelecting)
+
+                if !kindTags.isEmpty {
+                    TagFilterBar(tags: kindTags, selection: $tagFilter)
+                }
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
         }
     }
 
-    private var chartSection: some View {
-        Group {
-            Section(L("Miglior tempo per sessione", "Best time per session")) {
-                if store.sessions.count > 1 {
-                    Chart(Array(store.sessions.reversed())) { session in
-                        LineMark(x: .value(LK("Data", "Date"), session.start),
-                                 y: .value(LK("Secondi", "Seconds"), session.bestHold))
-                            .foregroundStyle(Theme.mint)
-                            .interpolationMethod(.monotone)
-                        PointMark(x: .value(LK("Data", "Date"), session.start),
-                                  y: .value(LK("Secondi", "Seconds"), session.bestHold))
-                            .foregroundStyle(Theme.mint)
-                    }
-                    .chartYAxisLabel(LK("secondi", "seconds"))
-                    .frame(height: 180)
-                    .padding(.vertical, 6)
-                } else {
-                    Text(L("Il grafico dell'andamento compare dalla seconda sessione.", "The progress chart appears from your second session."))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
+    private var emptyState: some View {
+        Section {
+            VStack(spacing: 14) {
+                Image(systemName: kind == .apnea ? "stopwatch" : "wind")
+                    .font(.system(size: 48))
+                    .foregroundStyle(Theme.accentGradient)
+                Text(L("Ancora nessuna sessione", "No sessions yet"))
+                    .font(.system(.title3, design: .rounded, weight: .bold))
+                Text(kind == .apnea
+                     ? L("Fai una sessione nella scheda Apnea: tempi, battito e ossigenazione compaiono qui.", "Do a session in the Apnea tab: times, heart rate and blood oxygen will appear here.")
+                     : L("Fai una sessione nella scheda Respira: durata e battito compaiono qui. Si salvano anche quelle interrotte, se durano almeno 20 secondi.", "Do a session in the Breathe tab: duration and heart rate will appear here. Stopped sessions are saved too, if they last at least 20 seconds."))
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .multilineTextAlignment(.center)
             }
-            .listRowBackground(Theme.card)
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 40)
+            .listRowBackground(Color.clear)
         }
     }
 
-    private var sessionsSection: some View {
+    private var noMatchState: some View {
+        Section {
+            VStack(spacing: 10) {
+                Text(L("Nessuna sessione con questo tag", "No sessions with this tag"))
+                    .font(.system(.headline, design: .rounded))
+                Button(L("Mostra tutte", "Show all")) { tagFilter = nil }
+                    .font(.subheadline.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    // MARK: Apnea
+
+    private var apneaSummary: some View {
+        let sessions = apneaSessions
+        return Section {
+            HStack(spacing: 10) {
+                StatTile(title: L("Sessioni", "Sessions"), value: "\(sessions.count)")
+                StatTile(title: "Record", value: (sessions.map(\.bestHold).max() ?? 0).stopwatchString, tint: Theme.mint)
+                StatTile(title: L("Apnea totale", "Total apnea"), value: Int(sessions.reduce(0) { $0 + $1.totalHold }).clockString, tint: Theme.cyan)
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
+        }
+    }
+
+    private var apneaChart: some View {
+        let sessions = apneaSessions
+        return Section(L("Miglior tempo per sessione", "Best time per session")) {
+            if sessions.count > 1 {
+                Chart(Array(sessions.reversed())) { session in
+                    LineMark(x: .value(LK("Data", "Date"), session.start),
+                             y: .value(LK("Secondi", "Seconds"), session.bestHold))
+                        .foregroundStyle(Theme.mint)
+                        .interpolationMethod(.monotone)
+                    PointMark(x: .value(LK("Data", "Date"), session.start),
+                              y: .value(LK("Secondi", "Seconds"), session.bestHold))
+                        .foregroundStyle(Theme.mint)
+                }
+                .chartYAxisLabel(LK("secondi", "seconds"))
+                .dayAxis(for: sessions.map(\.start))
+                .frame(height: 180)
+                .padding(.vertical, 6)
+            } else {
+                Text(L("Il grafico dell'andamento compare dalla seconda sessione.", "The progress chart appears from your second session."))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listRowBackground(Theme.card)
+    }
+
+    private var apneaList: some View {
         Section {
             if !isSelecting { SessionRowHeader() }
-            ForEach(store.sessions) { session in
-                if isSelecting {
-                    selectableRow(session)
-                } else {
-                    NavigationLink(value: session.id) {
-                        SessionRow(session: session)
-                    }
-                    .swipeActions(edge: .trailing) {
-                        Button {
-                            pendingDelete = session
-                        } label: {
-                            Label(L("Elimina", "Delete"), systemImage: "trash")
-                        }
-                        .tint(.red)
-                    }
+            ForEach(apneaSessions) { session in
+                row(id: session.id, tags: session.tags, hasNote: !session.note.isEmpty, value: session.id) {
+                    SessionRow(session: session)
                 }
             }
         } header: {
             Text(L("Sessioni", "Sessions"))
         } footer: {
-            Text(isSelecting
-                 ? L("Tocca le sessioni da eliminare, poi usa il cestino in basso.", "Tap the sessions to delete, then use the trash button below.")
-                 : L("I dati restano solo su questo iPhone. Tocca una sessione per grafici e tabella. Scorri una riga verso sinistra per eliminarla.", "Data stays on this iPhone only. Tap a session for charts and a table. Swipe a row left to delete it."))
+            listFooter
         }
         .listRowBackground(Theme.card)
     }
 
-    private func selectableRow(_ session: ApneaSession) -> some View {
-        let isOn = selection.contains(session.id)
-        return Button {
-            toggle(session)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isOn ? Theme.mint : Color.white.opacity(0.35))
-                SessionRow(session: session)
+    // MARK: Respirazione
+
+    private var breathingSummary: some View {
+        let sessions = breathingSessions
+        let total = sessions.reduce(0) { $0 + $1.duration }
+        let averages = sessions.compactMap(\.averageHeartRate)
+        let heart = averages.isEmpty ? "-" : "\(Int((averages.reduce(0, +) / Double(averages.count)).rounded()))"
+        return Section {
+            HStack(spacing: 10) {
+                StatTile(title: L("Sessioni", "Sessions"), value: "\(sessions.count)")
+                StatTile(title: L("Tempo totale", "Total time"), value: Int(total.rounded()).clockString, tint: Theme.mint)
+                StatTile(title: L("FC media", "Avg HR"), value: heart, tint: Theme.azure)
             }
-            .contentShape(Rectangle())
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private var breathingCharts: some View {
+        let sessions = Array(breathingSessions.reversed())
+        let withHeart = sessions.filter { $0.averageHeartRate != nil }
+        return Group {
+            Section(L("Minuti al giorno", "Minutes per day")) {
+                if sessions.count > 1 {
+                    Chart(sessions) { session in
+                        BarMark(x: .value(LK("Data", "Date"), session.start, unit: .day),
+                                y: .value(LK("Minuti", "Minutes"), session.duration / 60))
+                            .foregroundStyle(Theme.accentGradient)
+                            .cornerRadius(4)
+                    }
+                    .chartYAxisLabel(LK("minuti", "minutes"))
+                    .dayAxis(for: sessions.map(\.start))
+                    .frame(height: 160)
+                    .padding(.vertical, 6)
+                } else {
+                    Text(L("Il grafico compare dalla seconda sessione.", "The chart appears from your second session."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if withHeart.count > 1 {
+                Section(L("Battito medio per sessione", "Average heart rate per session")) {
+                    Chart(withHeart) { session in
+                        LineMark(x: .value(LK("Data", "Date"), session.start),
+                                 y: .value(LK("Battito", "Heart rate"), session.averageHeartRate ?? 0))
+                            .foregroundStyle(Theme.azure)
+                            .interpolationMethod(.monotone)
+                        PointMark(x: .value(LK("Data", "Date"), session.start),
+                                  y: .value(LK("Battito", "Heart rate"), session.averageHeartRate ?? 0))
+                            .foregroundStyle(Theme.azure)
+                    }
+                    .chartYScale(domain: .automatic(includesZero: false))
+                    .chartYAxisLabel("bpm")
+                    .dayAxis(for: withHeart.map(\.start))
+                    .frame(height: 160)
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+        .listRowBackground(Theme.card)
+    }
+
+    private var breathingList: some View {
+        Section {
+            if !isSelecting { BreathingRowHeader() }
+            ForEach(breathingSessions) { session in
+                row(id: session.id, tags: session.tags, hasNote: !session.note.isEmpty, value: BreathingRoute(id: session.id)) {
+                    BreathingRow(session: session)
+                }
+            }
+        } header: {
+            Text(L("Sessioni", "Sessions"))
+        } footer: {
+            listFooter
+        }
+        .listRowBackground(Theme.card)
+    }
+
+    // MARK: Righe
+
+    private var listFooter: some View {
+        Text(isSelecting
+             ? L("Tocca le sessioni, poi usa i pulsanti in basso per aggiungere tag o eliminarle.", "Tap sessions, then use the buttons below to add tags or delete them.")
+             : L("I dati restano solo su questo iPhone. Tocca una sessione per i dettagli. Scorri una riga verso destra per i tag, verso sinistra per eliminarla.", "Data stays on this iPhone only. Tap a session for details. Swipe a row right for tags, left to delete it."))
+    }
+
+    /// Riga dell'elenco: collegamento al dettaglio, oppure casella in modalità selezione.
+    @ViewBuilder
+    private func row<Route: Hashable, Content: View>(id: UUID, tags: [String], hasNote: Bool, value: Route,
+                                                     @ViewBuilder content: () -> Content) -> some View {
+        let label = VStack(alignment: .leading, spacing: 4) {
+            content()
+            TagLine(tags: tags, hasNote: hasNote)
+        }
+        if isSelecting {
+            let isOn = selection.contains(id)
+            Button {
+                toggle(id)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isOn ? Theme.mint : Color.white.opacity(0.35))
+                    label
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
+        } else {
+            NavigationLink(value: value) { label }
+                .swipeActions(edge: .leading) {
+                    Button {
+                        tagEditor = .single(id, tags: tags)
+                    } label: {
+                        Label("Tag", systemImage: "tag")
+                    }
+                    .tint(Theme.cobalt)
+                }
+                .swipeActions(edge: .trailing) {
+                    Button {
+                        pendingDelete = id
+                    } label: {
+                        Label(L("Elimina", "Delete"), systemImage: "trash")
+                    }
+                    .tint(.red)
+                }
+        }
     }
 
     /// Barra che compare in fondo durante la selezione.
     private var selectionBar: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             Button(allSelected ? L("Deseleziona tutto", "Deselect all") : L("Seleziona tutto", "Select all")) {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     if allSelected {
                         selection.removeAll()
                     } else {
-                        selection = Set(store.sessions.map(\.id))
+                        selection = Set(visibleIDs)
                     }
                 }
             }
@@ -364,6 +565,18 @@ struct HistoryScreen: View {
                 .monospacedDigit()
                 .foregroundStyle(.white.opacity(0.65))
                 .lineLimit(1)
+
+            Button {
+                tagEditor = .batch(selection)
+            } label: {
+                Image(systemName: "tag")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(selection.isEmpty ? Color.white.opacity(0.3) : Theme.mint)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .disabled(selection.isEmpty)
+            .accessibilityLabel(L("Aggiungi tag alle sessioni selezionate", "Add tags to selected sessions"))
 
             Button {
                 confirmBatchDelete = true
@@ -385,7 +598,7 @@ struct HistoryScreen: View {
         .transition(.move(edge: .bottom))
     }
 
-    // MARK: Azioni di selezione
+    // MARK: Azioni
 
     private func toggleSelectionMode() {
         withAnimation(.easeInOut(duration: 0.25)) {
@@ -394,19 +607,51 @@ struct HistoryScreen: View {
         }
     }
 
-    private func toggle(_ session: ApneaSession) {
-        if selection.contains(session.id) {
-            selection.remove(session.id)
+    private func toggle(_ id: UUID) {
+        if selection.contains(id) {
+            selection.remove(id)
         } else {
-            selection.insert(session.id)
+            selection.insert(id)
+        }
+    }
+
+    private func delete(_ ids: Set<UUID>) {
+        if kind == .apnea {
+            store.delete(ids: ids)
+        } else {
+            store.deleteBreathing(ids: ids)
         }
     }
 
     private func deleteSelected() {
         withAnimation(.easeInOut(duration: 0.25)) {
-            store.delete(ids: selection)
+            delete(selection)
             selection.removeAll()
-            if store.sessions.isEmpty { isSelecting = false }
+            if visibleIDs.isEmpty { isSelecting = false }
+        }
+    }
+}
+
+// MARK: - Asse delle date
+
+extension View {
+    /// Etichette dell'asse X sempre come giorno e mese ("5 dic"), mai come ore.
+    /// Con pochi giorni una tacca per giorno, altrimenti le sceglie il grafico.
+    func dayAxis(for dates: [Date]) -> some View {
+        let span = (dates.max() ?? .now).timeIntervalSince(dates.min() ?? .now)
+        let format = Date.FormatStyle.dateTime.day().month(.abbreviated)
+        return chartXAxis {
+            if span < 6 * 86_400 {
+                AxisMarks(values: .stride(by: .day)) { _ in
+                    AxisGridLine()
+                    AxisValueLabel(format: format)
+                }
+            } else {
+                AxisMarks(values: .automatic(desiredCount: 5)) { _ in
+                    AxisGridLine()
+                    AxisValueLabel(format: format)
+                }
+            }
         }
     }
 }
@@ -466,6 +711,7 @@ struct SessionDetailView: View {
 
     @State private var export = ExportState()
     @State private var refreshing = false
+    @State private var tagEditor: TagEditorRequest?
 
     private var session: ApneaSession? { store.session(id: sessionID) }
 
@@ -484,11 +730,12 @@ struct SessionDetailView: View {
         .inlineNavigationTitle()
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                ExportMenu(sessions: session.map { [$0] } ?? [], state: $export)
+                ExportMenu(payload: { CSVExporter.payload(for: session.map { [$0] } ?? []) }, state: $export)
                     .disabled(session == nil)
             }
         }
         .csvExport($export)
+        .tagEditor($tagEditor)
     }
 
     private func offset(_ date: Date, in session: ApneaSession) -> Double {
@@ -497,18 +744,6 @@ struct SessionDetailView: View {
 
     private func whole(_ value: Double?) -> String {
         value.map { "\(Int($0.rounded()))" } ?? "-"
-    }
-
-    private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.system(.headline, design: .rounded))
-            content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Theme.stroke, lineWidth: 1))
     }
 
     private func content(_ session: ApneaSession) -> some View {
@@ -520,7 +755,13 @@ struct SessionDetailView: View {
                     StatTile(title: L("FC media", "Avg HR"), value: whole(session.averageHeartRate), tint: Theme.azure)
                 }
 
-                card(L("Tempi di apnea", "Breath-hold times")) {
+                TagCard(tags: session.tags) {
+                    tagEditor = .single(session.id, tags: session.tags)
+                }
+
+                NoteCard(sessionID: session.id, note: session.note)
+
+                DetailCard(title: L("Tempi di apnea", "Breath-hold times")) {
                     Chart(Array(session.attempts.enumerated()), id: \.element.id) { index, attempt in
                         BarMark(x: .value(LK("Tentativo", "Attempt"), "\(index + 1)"),
                                 y: .value(LK("Secondi", "Seconds"), attempt.duration))
@@ -534,7 +775,7 @@ struct SessionDetailView: View {
                         .foregroundStyle(.white.opacity(0.6))
                 }
 
-                card(L("Battito cardiaco", "Heart rate")) {
+                DetailCard(title: L("Battito cardiaco", "Heart rate")) {
                     if session.heartRate.isEmpty {
                         Text(L("Nessun battito registrato: l'Apple Watch non era collegato durante la sessione.", "No heart rate recorded: Apple Watch wasn't connected during the session."))
                             .font(.footnote)
@@ -565,7 +806,7 @@ struct SessionDetailView: View {
                     }
                 }
 
-                card(L("Ossigenazione", "Blood oxygen")) {
+                DetailCard(title: L("Ossigenazione", "Blood oxygen")) {
                     if session.oxygen.isEmpty {
                         Text(L("Nessuna lettura trovata in Salute per questa sessione. L'Apple Watch misura l'ossigeno in automatico solo ogni tanto: per avere il dato, durante il recupero avvia una misurazione dall'app Livelli O₂ dell'orologio, poi aggiorna.", "No readings found in Health for this session. Apple Watch measures blood oxygen automatically only now and then: to get a reading, start a measurement from the Blood Oxygen app on your watch during recovery, then refresh."))
                             .font(.footnote)
@@ -603,7 +844,7 @@ struct SessionDetailView: View {
                     .disabled(refreshing)
                 }
 
-                card(L("Tabella dei tentativi", "Attempts table")) {
+                DetailCard(title: L("Tabella dei tentativi", "Attempts table")) {
                     Grid(alignment: .trailing, horizontalSpacing: 10, verticalSpacing: 10) {
                         GridRow {
                             Text(L("N.", "No."))

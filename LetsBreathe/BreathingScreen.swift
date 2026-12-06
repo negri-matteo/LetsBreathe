@@ -22,6 +22,8 @@ enum Theme {
     static let cyan    = Color(hex: 0x22D3EE)
     static let azure   = Color(hex: 0x3B9CFF)
     static let cobalt  = Color(hex: 0x4B7BFF)
+    /// Rosso dei tasti che fermano una sessione.
+    static let stop    = Color(hex: 0xEF4444)
     static let emerald = Color(hex: 0x10B981)
     static let ink     = Color(hex: 0x04121C)      // testo scuro sopra i colori chiari
 
@@ -310,6 +312,18 @@ final class SessionEngine: ObservableObject {
         let seconds: Int
     }
 
+    /// Dati di una sessione finita, completata o interrotta, da salvare nello storico.
+    struct Run: Equatable, Identifiable {
+        let id = UUID()
+        let profile: BreathingProfile
+        let start: Date
+        let end: Date
+        /// Secondi di respirazione effettiva, senza conto alla rovescia e pause.
+        let seconds: Double
+        let completedCycles: Int
+        let completed: Bool
+    }
+
     static let countdownSeconds = 3
 
     @Published private(set) var state: State = .idle
@@ -320,8 +334,11 @@ final class SessionEngine: ObservableObject {
     @Published private(set) var countdownLeft = SessionEngine.countdownSeconds
     @Published private(set) var sessionProgress = 0.0    // 0...1 sull'intera sessione
     @Published private(set) var completion: Completion?
+    /// Ultima sessione arrivata in fondo da sola. Quelle fermate a mano le restituisce `stop()`.
+    @Published private(set) var finishedRun: Run?
 
     private var profile: BreathingProfile?
+    private var startedAt = Date()
     private var phaseElapsed = 0.0
     private var finishedSeconds = 0.0
     private var countdownElapsed = 0.0
@@ -345,6 +362,7 @@ final class SessionEngine: ObservableObject {
         ToneGenerator.shared.stop()
         self.profile = profile
         completion = nil
+        startedAt = Date()
         resetValues()
         secondsLeft = profile.inhale
         state = .countdown
@@ -365,11 +383,22 @@ final class SessionEngine: ObservableObject {
         startTicker()
     }
 
-    func stop() {
+    /// Ferma la sessione. Se era in corso restituisce i dati di quanto fatto fin qui.
+    @discardableResult
+    func stop() -> Run? {
+        let run = interruptedRun()
         stopTicker()
         ToneGenerator.shared.stop()
         resetValues()
         state = .idle
+        return run
+    }
+
+    private func interruptedRun() -> Run? {
+        guard let profile, state != .idle else { return nil }
+        let breathing = state == .countdown ? 0 : finishedSeconds + phaseElapsed
+        return Run(profile: profile, start: startedAt, end: Date(), seconds: breathing,
+                   completedCycles: state == .countdown ? 0 : cycle - 1, completed: false)
     }
 
     /// Permette di spegnere/accendere il suono anche a sessione in corso.
@@ -485,9 +514,12 @@ final class SessionEngine: ObservableObject {
         guard let profile = profile else { stop(); return }
         stopTicker()
         let summary = Completion(name: profile.name, cycles: profile.cycles, seconds: profile.totalSeconds)
+        let run = Run(profile: profile, start: startedAt, end: Date(), seconds: Double(profile.totalSeconds),
+                      completedCycles: profile.cycles, completed: true)
         resetValues()
         state = .idle
         completion = summary
+        finishedRun = run
         if profile.hapticsEnabled { Haptics.success() }
         if profile.soundEnabled {
             ToneGenerator.shared.play(frequency: profile.tinSound, duration: 1.0, bell: true)
@@ -751,6 +783,11 @@ struct BreathingScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @StateObject private var engine = SessionEngine()
+    @EnvironmentObject private var vitals: VitalsMonitor
+    @EnvironmentObject private var store: ApneaStore
+
+    /// Le sessioni più brevi (prove, avvii per sbaglio) non finiscono nello storico.
+    private static let minimumSavedSeconds = 20.0
 
     @State private var profiles: [BreathingProfile] = []
     @State private var didLoad = false
@@ -1042,7 +1079,7 @@ struct BreathingScreen: View {
 
     private var controlsView: some View {
         HStack(spacing: 36) {
-            GlassIconButton(systemName: "stop.fill", label: L("Ferma la sessione", "Stop the session"), size: 56) { engine.stop() }
+            GlassIconButton(systemName: "stop.fill", label: L("Ferma la sessione", "Stop the session"), size: 56, tint: Theme.stop) { stopAndRecord() }
                 .disabled(!engine.isActive)
 
             Button(action: primaryAction) {
@@ -1076,6 +1113,7 @@ struct BreathingScreen: View {
             profileChips
             sessionProgressView
             orbView
+            VitalsBadge(owner: .breathing)
             statusView
             controlsView
         }
@@ -1185,11 +1223,9 @@ struct BreathingScreen: View {
         .preferredColorScheme(.dark)
         .onAppear(perform: loadProfiles)
         .onDisappear {
-            switch engine.state {
-            case .running: engine.pause()
-            case .countdown: engine.stop()
-            case .idle, .paused: break
-            }
+            // Uscendo dalla scheda la sessione finisce e si salva: così l'orologio
+            // resta libero per una sessione di apnea.
+            stopAndRecord()
         }
         .onChange(of: profiles) { _, _ in saveProfiles() }
         .onChange(of: engine.keepsScreenAwake) { _, awake in setScreenAwake(awake) }
@@ -1202,10 +1238,14 @@ struct BreathingScreen: View {
             guard phase != .active else { return }
             switch engine.state {
             case .running: engine.pause()
-            case .countdown: engine.stop()
+            case .countdown: stopAndRecord()
             case .idle, .paused: break
             }
         }
+        .onChange(of: engine.finishedRun) { _, run in
+            if let run { record(run) }
+        }
+        .task { await vitals.prepare() }
         .task(id: toast?.id) {
             guard toast != nil else { return }
             try? await Task.sleep(for: .seconds(1.8))
@@ -1236,10 +1276,43 @@ struct BreathingScreen: View {
     private func primaryAction() {
         guard let profile = selectedProfile else { return }
         switch engine.state {
-        case .idle: engine.start(profile: profile)
+        case .idle:
+            engine.start(profile: profile)
+            vitals.startSession(for: .breathing)
         case .running: engine.pause()
         case .paused: engine.resume()
         case .countdown: break
+        }
+    }
+
+    /// Ferma la sessione, se ce n'è una, e la salva nello storico.
+    private func stopAndRecord() {
+        if let run = engine.stop() {
+            record(run)
+        } else {
+            vitals.stopSession(for: .breathing)
+        }
+    }
+
+    private func record(_ run: SessionEngine.Run) {
+        let heartRate = vitals.stopSession(for: .breathing)
+        guard run.seconds >= Self.minimumSavedSeconds else { return }
+        store.addBreathing(BreathingSession(
+            start: run.start,
+            end: run.end,
+            timerName: run.profile.name,
+            pattern: run.profile.durations,
+            plannedCycles: run.profile.cycles,
+            completedCycles: run.completedCycles,
+            duration: run.seconds,
+            completed: run.completed,
+            heartRate: heartRate
+        ))
+        // Quella completata ha già il suo avviso in alto.
+        if !run.completed {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                toast = Toast(icon: "checkmark.seal.fill", text: L("Sessione salvata nello storico", "Session saved to history"))
+            }
         }
     }
 
@@ -1264,7 +1337,7 @@ struct BreathingScreen: View {
 
     private func selectProfile(_ index: Int) {
         guard profiles.indices.contains(index) else { return }
-        engine.stop()
+        stopAndRecord()
         selectedProfileIndex = index
         selectedProfileID = profiles[index].id.uuidString
     }
@@ -1284,7 +1357,7 @@ struct BreathingScreen: View {
         profile.name = profile.name.trimmed
         guard !profile.name.isEmpty, profile.cycleSeconds > 0 else { return }
 
-        engine.stop()
+        stopAndRecord()
         if let index = session.editingIndex, profiles.indices.contains(index) {
             profiles[index] = profile
             selectedProfileIndex = index
@@ -1311,7 +1384,7 @@ struct BreathingScreen: View {
 
     private func deleteProfile(at index: Int) {
         guard profiles.indices.contains(index) else { return }
-        engine.stop()
+        stopAndRecord()
         let selectedID = selectedProfile?.id
         profiles.remove(at: index)
         if let selectedID, let newIndex = profiles.firstIndex(where: { $0.id == selectedID }) {

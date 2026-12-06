@@ -29,6 +29,8 @@ App per iPhone e Apple Watch per esercizi di respirazione guidata e allenamento 
 - Timer personalizzati: durata di ogni fase (0–60 s) e numero di cicli (1–30).
 - Cerchio animato che segue il respiro, conto alla rovescia iniziale, pausa e ripresa.
 - Suoni generati in tempo reale (tono e frequenza regolabili), beep a ogni secondo e vibrazione al cambio fase, tutti attivabili singolarmente.
+- Battito in tempo reale dall'Apple Watch durante la sessione.
+- Ogni sessione finisce nello storico, anche se interrotta (se dura almeno 20 secondi).
 
 ### Apnea
 - Cronometro a un tocco: un tocco avvia, uno ferma, il successivo inizia un nuovo tentativo nella stessa sessione.
@@ -37,15 +39,18 @@ App per iPhone e Apple Watch per esercizi di respirazione guidata e allenamento 
 - Il tempo resta preciso anche se l'app va in secondo piano.
 
 ### Apple Watch
-- All'inizio di una sessione di apnea, l'iPhone apre automaticamente l'app sull'orologio.
+- All'inizio di una sessione di apnea o di respirazione, l'iPhone apre automaticamente l'app sull'orologio.
 - Il Watch avvia una sessione di allenamento per tenere acceso il sensore e invia il battito all'iPhone in tempo reale.
 - A fine sessione l'allenamento viene scartato: non compare in Fitness né in Salute.
 - Le letture di ossigenazione (SpO₂) registrate dall'orologio durante la sessione vengono lette da Salute.
 
 ### Storico
-- Elenco delle sessioni con tentativi, tempo migliore, battito minimo, medio e massimo e SpO₂ minima per ogni tentativo.
-- Grafici: andamento del tempo migliore nel tempo, durata di ogni tentativo, battito e SpO₂ durante la sessione.
-- Esportazione in **CSV** (salvataggio in File o invio per email). Il separatore si adatta alle impostazioni del telefono, così il file si apre correttamente in Excel e Numbers.
+- Due sezioni: **Apnea** e **Respirazione**.
+- Apnea: tentativi, tempo migliore, battito minimo, medio e massimo e SpO₂ minima per ogni tentativo. Grafici dell'andamento del tempo migliore, della durata di ogni tentativo, del battito e della SpO₂.
+- Respirazione: timer usato, durata, cicli fatti, battito minimo, medio e massimo e variazione del battito tra il primo e l'ultimo minuto. Grafici dei minuti per sessione e del battito medio.
+- **Tag**: una o più etichette per ogni sessione (es. "mattina", "gara"), da aggiungere nel dettaglio, scorrendo la riga verso destra o a più sessioni insieme in modalità selezione. Un filtro in alto mostra solo le sessioni con un certo tag.
+- **Note**: un testo libero su ogni sessione, da scrivere nel dettaglio. Nell'elenco un'icona indica le sessioni con una nota.
+- Esportazione in **CSV** di apnea e respirazione, con tag e note (salvataggio in File o invio per email). Si esportano le sessioni visibili: con un filtro attivo, solo quelle con quel tag. Il separatore si adatta alle impostazioni del telefono, così il file si apre correttamente in Excel e Numbers.
 
 ### Altro
 - Interfaccia in **italiano** e **inglese**, selezionabile dall'app (anche il Watch segue la lingua scelta).

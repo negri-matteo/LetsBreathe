@@ -255,7 +255,7 @@ struct WatchRootView: View {
             return t("Rilevazione interrotta", "Tracking stopped")
         case nil:
             return workout.isRunning ? t("Battito inviato all'iPhone", "Heart rate sent to iPhone")
-                                     : t("Avvia l'apnea dall'iPhone", "Start a breath-hold on iPhone")
+                                     : t("Avvia una sessione dall'iPhone", "Start a session on iPhone")
         }
     }
 

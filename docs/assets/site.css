@@ -136,7 +136,7 @@ html:not(.js) .panel + .panel { margin-top: var(--space-3xl); }
   .shots--watch { padding-inline: 0; }
 }
 @media (max-width: 40rem) {
-  .nav ul li:not(:last-child) { display: none; }
+  .nav ul li:not(:nth-last-child(-n+2)) { display: none; }
   .patterns td { height: 64px; padding-left: var(--space-xs); font-size: var(--text-lg); }
   .patterns th { padding-left: var(--space-xs); font-size: var(--text-xs); }
   .patterns td:first-child { font-size: var(--text-md); }

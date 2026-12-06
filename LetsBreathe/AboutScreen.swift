@@ -217,15 +217,19 @@ struct SafetyConsentView: View {
 
 struct AboutScreen: View {
     @EnvironmentObject private var store: ApneaStore
+    @AppStorage(WatchPreference.key) private var watchEnabled = true
     @State private var confirmWipe = false
 
+    /// Sessioni di apnea e di respirazione.
+    private var sessionCount: Int { store.sessions.count + store.breathingSessions.count }
+
     private var sessionsLabel: String {
-        switch store.sessions.count {
+        switch sessionCount {
         case 0: return L("Nessuna sessione salvata", "No sessions saved")
         case 1: return L("1 sessione salvata su questo iPhone", "1 session saved on this iPhone")
         default:
-            return L("\(store.sessions.count) sessioni salvate su questo iPhone",
-                     "\(store.sessions.count) sessions saved on this iPhone")
+            return L("\(sessionCount) sessioni salvate su questo iPhone",
+                     "\(sessionCount) sessions saved on this iPhone")
         }
     }
 
@@ -267,6 +271,13 @@ struct AboutScreen: View {
                     .listRowBackground(Color.clear)
                 }
 
+                Section(L("Sicurezza", "Safety")) {
+                    ForEach(LegalText.safetyPoints, id: \.self) { point in
+                        bullet(point)
+                    }
+                }
+                .listRowBackground(Theme.card)
+
                 Section {
                     LanguagePicker()
                 } footer: {
@@ -275,10 +286,53 @@ struct AboutScreen: View {
                 }
                 .listRowBackground(Theme.card)
 
-                Section(L("Sicurezza", "Safety")) {
-                    ForEach(LegalText.safetyPoints, id: \.self) { point in
-                        bullet(point)
+                Section {
+                    Toggle(isOn: $watchEnabled) {
+                        Label(L("Collega l'Apple Watch", "Connect Apple Watch"), systemImage: "applewatch")
                     }
+                    .tint(Theme.mint)
+                } header: {
+                    Text("Apple Watch")
+                } footer: {
+                    Text(watchEnabled
+                         ? L("All'avvio di una sessione di apnea o di respirazione l'app si apre sull'orologio e invia il battito all'iPhone.",
+                             "When a breath-hold or breathing session starts, the app opens on the watch and sends your heart rate to iPhone.")
+                         : L("L'orologio non viene usato: le sessioni registrano solo i tempi. Le letture di ossigeno già presenti in Salute restano disponibili nello storico.",
+                             "The watch isn't used: sessions record times only. Blood oxygen readings already in Health are still available in History."))
+                }
+                .listRowBackground(Theme.card)
+
+                Section {
+                    NavigationLink {
+                        TagManagerView()
+                    } label: {
+                        HStack {
+                            Label("Tag", systemImage: "tag")
+                            Spacer()
+                            Text("\(store.allTags.count)")
+                                .monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                    }
+                } header: {
+                    Text(L("Organizzazione", "Organization"))
+                } footer: {
+                    Text(L("Rinomina i tag, cambiane il colore o eliminali.", "Rename tags, change their color or delete them."))
+                }
+                .listRowBackground(Theme.card)
+
+                Section {
+                    Button(role: .destructive) {
+                        confirmWipe = true
+                    } label: {
+                        Label(L("Elimina tutto lo storico", "Delete all history"), systemImage: "trash")
+                    }
+                    .disabled(sessionCount == 0)
+                } header: {
+                    Text(L("Dati sul dispositivo", "Data on this device"))
+                } footer: {
+                    Text(L("\(sessionsLabel). Disinstallando l'app i dati vengono rimossi insieme a essa.",
+                           "\(sessionsLabel). Uninstalling the app removes its data too."))
                 }
                 .listRowBackground(Theme.card)
 
@@ -314,21 +368,6 @@ struct AboutScreen: View {
                     } else {
                         Label(AppInfo.supportEmail, systemImage: "envelope")
                     }
-                }
-                .listRowBackground(Theme.card)
-
-                Section {
-                    Button(role: .destructive) {
-                        confirmWipe = true
-                    } label: {
-                        Label(L("Elimina tutto lo storico", "Delete all history"), systemImage: "trash")
-                    }
-                    .disabled(store.sessions.isEmpty)
-                } header: {
-                    Text(L("Dati sul dispositivo", "Data on this device"))
-                } footer: {
-                    Text(L("\(sessionsLabel). Disinstallando l'app i dati vengono rimossi insieme a essa.",
-                           "\(sessionsLabel). Uninstalling the app removes its data too."))
                 }
                 .listRowBackground(Theme.card)
 

@@ -14,7 +14,22 @@ import WatchConnectivity
 // vengono lette da lì a fine sessione.
 
 enum WatchStatus {
-    case idle, connecting, live, unavailable
+    /// `off`: il collegamento all'orologio è spento nelle Info.
+    case idle, connecting, live, unavailable, off
+}
+
+/// Preferenza dell'utente: collegare o no l'app all'Apple Watch. Attiva di default.
+enum WatchPreference {
+    static let key = "watchEnabled"
+
+    static var isEnabled: Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+}
+
+/// Chi sta usando il battito dall'orologio: una sola sessione alla volta.
+enum VitalsOwner {
+    case apnea, breathing
 }
 
 /// Chiavi dei messaggi scambiati con l'orologio: devono coincidere con quelle in WatchApp.swift.
@@ -32,6 +47,8 @@ enum WatchLink {
 final class VitalsMonitor: NSObject, ObservableObject {
     @Published private(set) var heartRate: Double?
     @Published private(set) var status: WatchStatus = .idle
+    /// La sessione che riceve il battito in questo momento.
+    @Published private(set) var owner: VitalsOwner?
 
     private let healthStore = HKHealthStore()
     private var samples: [VitalSample] = []
@@ -54,23 +71,34 @@ final class VitalsMonitor: NSObject, ObservableObject {
         try? await healthStore.requestAuthorization(toShare: share, read: read)
     }
 
-    func startSession() {
+    /// Avvia la rilevazione per una sessione. Restituisce false se l'orologio
+    /// è già usato dall'altra sessione: in quel caso questa registra solo i tempi.
+    @discardableResult
+    func startSession(for owner: VitalsOwner) -> Bool {
+        if let current = self.owner, current != owner { return false }
+        self.owner = owner
         samples = []
         heartRate = nil
         isRecording = true
+        // Collegamento spento nelle Info: l'orologio non si apre, si registrano solo i tempi.
+        guard WatchPreference.isEnabled else {
+            status = .off
+            return true
+        }
         #if DEBUG
         // Solo per gli screenshot: con l'argomento -demoVitals il battito è simulato.
         if ProcessInfo.processInfo.arguments.contains("-demoVitals") {
             startDemoVitals()
-            return
+            return true
         }
         #endif
         guard HKHealthStore.isHealthDataAvailable(), WCSession.isSupported() else {
             status = .unavailable
-            return
+            return true
         }
         status = .connecting
         Task { await launchWatchApp() }
+        return true
     }
 
     private func launchWatchApp() async {
@@ -99,8 +127,11 @@ final class VitalsMonitor: NSObject, ObservableObject {
     }
 
     /// Ferma la rilevazione sull'orologio e restituisce il battito registrato.
+    /// Se la sessione indicata non è quella che usa l'orologio non cambia nulla.
     @discardableResult
-    func stopSession() -> [VitalSample] {
+    func stopSession(for owner: VitalsOwner) -> [VitalSample] {
+        guard self.owner == owner else { return [] }
+        self.owner = nil
         isRecording = false
         status = .idle
         heartRate = nil
@@ -201,12 +232,16 @@ final class VitalsMonitor: ObservableObject {
 
     func prepare() async {}
 
-    func startSession() {
+    @Published private(set) var owner: VitalsOwner?
+
+    @discardableResult
+    func startSession(for owner: VitalsOwner) -> Bool {
         status = .unavailable
+        return true
     }
 
     @discardableResult
-    func stopSession() -> [VitalSample] {
+    func stopSession(for owner: VitalsOwner) -> [VitalSample] {
         status = .idle
         return []
     }

@@ -237,17 +237,6 @@ struct ApneaScreen: View {
         }
     }
 
-    private var watchText: String {
-        switch vitals.status {
-        case .idle: return L("Il battito arriva dall'Apple Watch all'avvio", "Heart rate comes from Apple Watch once you start")
-        case .connecting: return L("Collegamento all'Apple Watch", "Connecting to Apple Watch")
-        case .unavailable: return L("Apple Watch non disponibile: registro solo i tempi", "Apple Watch unavailable: recording times only")
-        case .live:
-            if let bpm = vitals.heartRate { return "\(Int(bpm.rounded())) bpm" }
-            return L("Apple Watch collegato", "Apple Watch connected")
-        }
-    }
-
     // MARK: Sottoviste
 
     private var header: some View {
@@ -354,22 +343,6 @@ struct ApneaScreen: View {
         .accessibilityLabel("\(status.title). \(engine.elapsed.stopwatchString). \(status.next)")
     }
 
-    private var vitalsStrip: some View {
-        HStack(spacing: 8) {
-            Image(systemName: vitals.status == .live ? "heart.fill" : "applewatch")
-                .foregroundStyle(vitals.status == .live ? Theme.mint : Color.white.opacity(0.6))
-            Text(watchText)
-                .font(.system(.footnote, design: .rounded, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(.white.opacity(0.8))
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Theme.stroke, lineWidth: 1))
-        .accessibilityElement(children: .combine)
-    }
-
     private var statusView: some View {
         VStack(spacing: 6) {
             Text(status.title)
@@ -392,7 +365,7 @@ struct ApneaScreen: View {
         Button(action: endSession) {
             Label(L("Termina e salva la sessione", "End and save the session"), systemImage: "stop.fill")
                 .font(.headline)
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.stop)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
                 .background(.ultraThinMaterial, in: Capsule())
@@ -415,7 +388,7 @@ struct ApneaScreen: View {
                 statsRow
                 attemptsStrip
                 orb
-                vitalsStrip
+                VitalsBadge(owner: .apnea)
                 statusView
                 endButton
             }
@@ -449,11 +422,11 @@ struct ApneaScreen: View {
     private func handleTap() {
         let wasIdle = engine.state == .idle
         engine.tap()
-        if wasIdle, engine.state != .idle { vitals.startSession() }
+        if wasIdle, engine.state != .idle { vitals.startSession(for: .apnea) }
     }
 
     private func endSession() {
-        let heartRate = vitals.stopSession()
+        let heartRate = vitals.stopSession(for: .apnea)
         guard var session = engine.endSession() else { return }
         session.heartRate = heartRate
         store.add(session)
@@ -480,6 +453,63 @@ struct ApneaScreen: View {
         #if canImport(UIKit)
         UIApplication.shared.isIdleTimerDisabled = awake
         #endif
+    }
+}
+
+// MARK: - Battito dall'Apple Watch
+
+/// Capsula con lo stato dell'orologio e il battito in tempo reale.
+/// Usata da Apnea e da Respira: ognuna vede solo il proprio battito.
+struct VitalsBadge: View {
+    let owner: VitalsOwner
+    @EnvironmentObject private var vitals: VitalsMonitor
+    @AppStorage(WatchPreference.key) private var watchEnabled = true
+
+    /// L'orologio sta mandando il battito all'altra sessione.
+    private var busyElsewhere: Bool {
+        vitals.owner != nil && vitals.owner != owner
+    }
+
+    private var isLive: Bool { !busyElsewhere && vitals.status == .live }
+
+    private var text: String {
+        if busyElsewhere {
+            return owner == .breathing
+                ? L("Apple Watch in uso dalla sessione di apnea", "Apple Watch in use by the breath-hold session")
+                : L("Apple Watch in uso dalla respirazione", "Apple Watch in use by the breathing session")
+        }
+        switch vitals.status {
+        case .idle:
+            return watchEnabled ? L("Il battito arriva dall'Apple Watch all'avvio", "Heart rate comes from Apple Watch once you start")
+                                : L("Apple Watch scollegato nelle Info", "Apple Watch turned off in About")
+        case .off: return L("Apple Watch scollegato: registro solo i tempi", "Apple Watch turned off: recording times only")
+        case .connecting: return L("Collegamento all'Apple Watch", "Connecting to Apple Watch")
+        case .unavailable: return L("Apple Watch non disponibile: registro solo i tempi", "Apple Watch unavailable: recording times only")
+        case .live:
+            if let bpm = vitals.heartRate { return "\(Int(bpm.rounded())) bpm" }
+            return L("Apple Watch collegato", "Apple Watch connected")
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: isLive ? "heart.fill" : (watchEnabled ? "applewatch" : "applewatch.slash"))
+                .foregroundStyle(isLive ? Theme.mint : Color.white.opacity(0.6))
+                .symbolEffect(.pulse, options: .repeating, isActive: isLive)
+            Text(text)
+                .font(.system(.footnote, design: .rounded, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.8))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .contentTransition(.numericText())
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Theme.stroke, lineWidth: 1))
+        .animation(.easeInOut(duration: 0.3), value: vitals.heartRate)
+        .accessibilityElement(children: .combine)
     }
 }
 
